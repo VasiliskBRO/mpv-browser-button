@@ -35,10 +35,65 @@ if ($url -match $kodik) {
 }
 
 $mpvArgs = @($config.args)
+$catalogReady = $false
+$kodikCatalog = $url -match $kodik -and (Test-Web $query['ref']) -and ([uri]$query['ref']).Host -match '(^|\.)kodik(player|film|play|cdn)?\.(com|info|cc|biz|net|tv)$'
+if ((Test-Web $query['ref']) -and (([uri]$query['ref']).Host -match '(^|\.)animelib\.org$' -or $kodikCatalog)) {
+    try {
+        $text = $null
+        if ($query['catalog'] -match '^[a-zA-Z0-9_-]{1,28500}$') {
+            $b64 = $query['catalog'].Replace('-', '+').Replace('_', '/')
+            $bytes = [Convert]::FromBase64String($b64.PadRight(4 * [math]::Ceiling($b64.Length / 4), '='))
+            $gzip = [IO.Compression.GZipStream]::new([IO.MemoryStream]::new($bytes), [IO.Compression.CompressionMode]::Decompress)
+            $reader = [IO.StreamReader]::new($gzip)
+            try {
+                $buf = New-Object char[] 1048577
+                $n = $reader.ReadBlock($buf, 0, $buf.Length)
+                if ($n -lt $buf.Length) { $text = [string]::new($buf, 0, $n) }
+            } finally { $reader.Dispose() }
+        } elseif ($query['catalogId'] -match '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$') {
+            $downloads = (New-Object -ComObject Shell.Application).Namespace('shell:Downloads').Self.Path
+            $src = Join-Path $downloads "prism-animelib-$($query['catalogId']).json"
+            for ($i = 0; $i -lt 40 -and !(Test-Path -LiteralPath $src); $i++) { Start-Sleep -Milliseconds 150 }
+            if ((Get-Item -LiteralPath $src).Length -le 1048576) { $text = [IO.File]::ReadAllText($src) }
+        }
+        if ($text -and $text.TrimStart().StartsWith('[')) {
+            if ($kodikCatalog) {
+                # The quality probe above can change the initial playlist URL.
+                $entries = $text | ConvertFrom-Json
+                $entry = $entries[0]
+                if ($entry.url -ne $query['url']) { throw 'Unexpected Kodik entry' }
+                $entry.url = $url
+                foreach ($v in $entry.versions) {
+                    if ($v.url -eq $query['url']) {
+                        $v.url = $url
+                        $v | Add-Member -NotePropertyName variants -NotePropertyValue ($kodikVariants -join '/') -Force
+                    } elseif (!$v.variants) {
+                        $v | Add-Member -NotePropertyName variants -NotePropertyValue ([regex]::Match($v.url, $kodik).Groups[1].Value) -Force
+                    }
+                }
+                $text = ConvertTo-Json -InputObject @($entry) -Compress -Depth 6
+            }
+            $id = [guid]::NewGuid().ToString('N')
+            [IO.File]::WriteAllText((Join-Path $env:TEMP "prism-versions-$id.json"), $text)
+            $seriesMode = $kodikCatalog -and $entry.series -and $entry.series.Count -gt 1
+            if ($seriesMode) {
+                $mpvArgs += "--script-opts-append=kodik-series=$id"
+            } else {
+                $mpvArgs += "--script-opts-append=animelib-catalog=$id"
+            }
+            $catalogReady = $true
+        }
+    } catch { Write-Verbose "AnimeLib: $_" }
+}
 if (Test-Web $query['ref']) { $mpvArgs += "--referrer=$($query['ref'])" }
 
 # Время и название относятся только к первому ролику.
 $firstArgs = @()
+$sub = $query['sub']
+# --sub-files-append принимает один адрес; не интерпретируем его как список файлов.
+if (!$catalogReady -and (Test-Web $sub) -and [uri]::IsWellFormedUriString($sub, [UriKind]::Absolute)) {
+    $firstArgs += "--sub-files-append=$sub"
+}
 $start = 0.0
 if ([double]::TryParse($query['start'], [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$start) -and $start -gt 1) {
     $firstArgs += '--start=' + $start.ToString('0.0', [Globalization.CultureInfo]::InvariantCulture)
@@ -86,4 +141,14 @@ if ($queue.Count -gt 1 -and ([uri]$url).Host -match '(^|\.)youtube\.com$') {
 
 # Кавычки для командной строки Windows (кавычки внутри значений экранируем).
 $line = ($mpvArgs | ForEach-Object { '"' + ($_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"' }) -join ' '
-Start-Process -FilePath $config.mpv -ArgumentList $line
+$player = Start-Process -FilePath $config.mpv -ArgumentList $line -PassThru
+if ($seriesMode -and $query['bridge'] -match '^\d{5}$' -and $query['session'] -cmatch '^[0-9a-f]{64}$') {
+    $script = Join-Path $PSScriptRoot 'kodik_bridge.py'
+    $python = Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($python -and (Test-Path -LiteralPath $script)) {
+        $env:PRISM_MAILBOX = $query['session']
+        try {
+            Start-Process -WindowStyle Hidden -FilePath $python.Source -ArgumentList "-I `"$script`" $($query['bridge']) $id $($player.Id)"
+        } finally { Remove-Item Env:PRISM_MAILBOX }
+    }
+}

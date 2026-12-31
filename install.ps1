@@ -33,6 +33,7 @@ if (-not (Get-Command yt-dlp -ErrorAction SilentlyContinue) -and -not (Test-Path
 
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'mpvpip.ps1') -Destination $dest -Force
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'kodik_bridge.py') -Destination $dest -Force
 
 # Свои параметры mpv можно дописать в config.json → "args" (например "--ontop").
 $configPath = Join-Path $dest 'config.json'

@@ -2,7 +2,7 @@
 // @name         mpv browser button
 // @name:ru      Кнопка «mpv» на видео
 // @namespace    https://github.com/VasiliskBRO/mpv-browser-button
-// @version      1.9
+// @version      1.17
 // @description  Button on any video: opens it in mpv from the same moment and pauses it in the browser.
 // @description:ru При наведении на видео появляется кнопка: открывает ролик в mpv с того же места, а в браузере ставит на паузу.
 // @homepageURL  https://github.com/VasiliskBRO/mpv-browser-button
@@ -12,6 +12,8 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
+// @grant        GM_xmlhttpRequest
+// @connect      127.0.0.1
 // @inject-into  content
 // @run-at       document-idle
 // ==/UserScript==
@@ -273,8 +275,23 @@
     const team = current.team?.id;
     const name = document.title.match(/^Аниме (.+?) смотреть онлайн/)?.[1] || document.title;
     const item = (i) => {
-      const best = pick(i === cur ? current : own(details[i]).find((x) => x.team?.id === team));
-      return best ? { ...best, title: `${name} — серия ${list[i].number}` } : null;
+      const players = own(details[i]);
+      const selected = i === cur ? current : players.find((x) => x.team?.id === team &&
+        x.translation_type?.id === current.translation_type?.id) || players[0];
+      const best = pick(selected);
+      if (!best) return null;
+      const versions = players.flatMap((p) => {
+        const media = pick(p);
+        if (!media) return [];
+        const subs = (p.subtitles || []).filter((s) => /^https?:\/\//i.test(s?.src));
+        const sub = (subs.find((s) => s.format === "ass") || subs.find((s) => s.format === "vtt"))?.src;
+        return [{...media, key: `${p.team?.id ?? p.id}:${p.translation_type?.id}`,
+          title: p.team?.name || p.translation_type?.label || "AnimeLib",
+          kind: p.translation_type?.label || "", sub}];
+      });
+      const {number, season} = list[i];
+      return { ...best, versions, number, season:season?.number ?? (typeof season === "object" ? undefined : season),
+        title: `${name} — серия ${number}` };
     };
     // Серии подряд в обе стороны, пока у них есть эта озвучка.
     const items = [item(cur)];
@@ -291,7 +308,423 @@
       if (!it) break;
       items.push(it);
     }
-    return { items, pos };
+    // Keep the selected episode inside both the handler's 100-item limit
+    // and Windows' URI budget, including the repeated queue parameters.
+    const cost = it => new URLSearchParams({q:it.url,qt:it.title,qv:it.variants}).toString().length+1;
+    let length = items.reduce((sum,it)=>sum+cost(it),0);
+    while (items.length>1 && (items.length>100 || length>22000)) {
+      if (pos>items.length-1-pos) { length-=cost(items.shift()); pos--; }
+      else length-=cost(items.pop());
+    }
+    const subs = (current.subtitles || []).filter((s) => /^https?:\/\//i.test(s?.src));
+    const sub = (subs.find((s) => s.format === "ass") || subs.find((s) => s.format === "vtt"))?.src;
+    return { items, pos, sub };
+  }
+
+  // Keep mpvpip:// below Windows' command-line limit. Long seasons travel as
+  // a browser download; the handler only accepts our random basename.
+  async function attachCatalog(params, items) {
+    const json = JSON.stringify(items.map(({url, versions, season, number, series, at}) =>
+      ({url, versions, season, number, series, at})));
+    const gz = new Blob([json]).stream().pipeThrough(new CompressionStream("gzip"));
+    const bytes = new Uint8Array(await new Response(gz).arrayBuffer());
+    const packed = btoa(Array.from(bytes, (n) => String.fromCharCode(n)).join(""))
+      .replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+    if (params.toString().length + packed.length < 28500) {
+      params.set("catalog", packed);
+    } else {
+      const id = crypto.randomUUID();
+      const a = document.createElement("a");
+      a.download = `prism-animelib-${id}.json`;
+      a.href = URL.createObjectURL(new Blob([json], {type: "application/json"}));
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+      params.set("catalogId", id);
+    }
+  }
+
+  // Берём дорожку именно этого видео, а не последнюю загрузку вкладки:
+  // после смены серии там могут оставаться субтитры предыдущей.
+  function subtitleUrl(video) {
+    const tracks = [...video.querySelectorAll("track[src]")].filter(
+      (t) => ["subtitles", "captions"].includes(t.kind) && /^https?:\/\//i.test(t.src)
+    );
+    const chosen = tracks.find((t) => t.track?.mode === "showing") ||
+      (tracks.length === 1 ? tracks[0] : null);
+    return chosen?.src || "";
+  }
+
+  const kodikHost = /(^|\.)kodik(?:player|film|play|cdn)?\.(?:com|info|cc|biz|net|tv)$/i;
+  const kodikManifest = /\/\d{3,4}\.mp4:hls:manifest\.m3u8(?:\?|$)/i;
+  const episodePath = /^\/(?:seria|video)\/\d+\/[\w-]+\/\d+p\/?$/;
+  const seasonPath = /^\/season\/\d+\/[\w-]+\/\d+p\/?$/;
+  function releasePath(u) {
+    if (episodePath.test(u.pathname)) return u.pathname;
+    const ep = u.searchParams.get("episode");
+    if (seasonPath.test(u.pathname) && /^\d+(?:\.\d+)?$/.test(ep || "")) {
+      return `${u.pathname}?translations=false&only_episode=true&only_season=true&episode=${ep}`;
+    }
+    return null;
+  }
+
+  async function yummyRows(frame, origin) {
+    const current = releasePath(new URL(frame.src));
+    if (!current) return [];
+    const endpoint = performance.getEntriesByType("resource").reverse().find(r => {
+      const u = new URL(r.name);
+      return u.origin === location.origin && /^\/api\/anime\/\d+\/videos$/.test(u.pathname);
+    });
+    if (!endpoint) return [];
+    const data = JSON.parse(await pageFetch(endpoint.name, {})).response;
+    const candidates = [];
+    for (const video of data || []) {
+      if (!/kodik/i.test(video.data?.player) || !video.iframe_url) continue;
+      const u = new URL(video.iframe_url, location.href);
+      const path = releasePath(u);
+      if (u.origin !== origin || !path) continue;
+      const name = video.data.dubbing || "Kodik";
+      candidates.push({path, number:String(video.number), title:name.replace(/^Озвучка\s+/i,""),
+        kind:/субтитр|subtitles/i.test(name) ? "Субтитры" : "Озвучка"});
+    }
+    const selected = candidates.find(row => row.path === current);
+    return selected ? candidates : [];
+  }
+  const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+  // Only accept links to individual releases hosted by the requesting frame.
+  function kodikLinks(doc, origin) {
+    const links = [];
+    for (const el of doc.querySelectorAll("option[value], [data-kodik], [data-player-url], [data-link], a[href*='kodik']")) {
+      const raw = el.dataset.kodik || el.dataset.playerUrl || el.dataset.link || el.value || el.href;
+      if (!raw) continue;
+      try {
+        const u = new URL(raw, origin);
+        const title = (el.dataset.title || el.textContent || "").trim();
+        if (u.origin === origin && episodePath.test(u.pathname) && title && title.length < 100 &&
+            el.closest('[class*="translat"],[class*="voice"],[class*="dub"],[data-kodik]')) {
+          links.push({path:u.pathname, title, kind:"Kodik"});
+        }
+      } catch {}
+    }
+    return links;
+  }
+
+  const episodeFetchers = new WeakMap();
+  function goRows(doc, origin, number) {
+    const rows = [];
+    for (const el of doc.querySelectorAll('[data-provider-slug="kodik"][data-player]')) {
+      const u = new URL(el.dataset.player, location.href);
+      if (u.origin !== origin || !releasePath(u)) continue;
+      const title = el.dataset.translationTitle;
+      rows.push({path:releasePath(u), title, number, kind:/субтитр/i.test(title) ? "Субтитры" : "Озвучка"});
+    }
+    return rows;
+  }
+
+  addEventListener("message", async e => {
+    if (typeof e.data !== "string" || !e.source) return;
+    const fetchOne = /^prism-kodik-episode:(\d+)$/.exec(e.data);
+    if (!fetchOne && e.data !== "prism-kodik-list") return;
+    const origin = new URL(e.origin === "null" ? "https://invalid.local" : e.origin);
+    const frame = [...document.querySelectorAll("iframe")].find(f => f.contentWindow === e.source);
+    if (!kodikHost.test(origin.hostname) || origin.protocol !== "https:" || !frame) return;
+    if (fetchOne) {
+      const load = episodeFetchers.get(frame);
+      const result = load ? await load(Number(fetchOne[1])).catch(() => []) : [];
+      e.source.postMessage(`prism-kodik-result:${fetchOne[1]}:` + JSON.stringify(result), e.origin);
+      return;
+    }
+    let rows = kodikLinks(document, e.origin);
+    if (/(^|\.)animego\.me$/.test(location.hostname)) {
+      const eps = [...document.querySelectorAll(".player [data-episode][data-episode-number]")];
+      const ids = [...new Map(eps.map(el=>[el.dataset.episode,el.dataset])).values()];
+      const lastId = performance.getEntriesByType("resource").reverse()
+        .find(r=>r.name.includes("/player/videos/"))?.name.split("/").pop()?.split("?")[0];
+      const current = ids.findIndex(d => d.episode === lastId);
+      const input = document.querySelector('.player [data-episode].active, .player [data-episode]:has(.active)');
+      const at = input ? ids.findIndex(d=>d.episode === input.dataset.episode) : current;
+      const active = at >= 0 ? at : ids.findIndex(d=>d.episodeNumber === new URL(location.href).searchParams.get("episode"));
+      if (active >= 0) {
+        rows = goRows(document,e.origin,ids[active].episodeNumber);
+        ids.forEach((d,i)=>{ if (i !== active) rows.push({number:d.episodeNumber, lazy:i}); });
+        episodeFetchers.set(frame, async i => {
+          if (!/^\d+$/.test(ids[i]?.episode || "")) return [];
+          const data = JSON.parse(await pageFetch(`/player/videos/${ids[i].episode}`,{"X-Requested-With":"XMLHttpRequest"})).data;
+          return goRows(new DOMParser().parseFromString(data.content,"text/html"),e.origin,ids[i].episodeNumber);
+        });
+      } else rows = goRows(document,e.origin);
+    }
+    if (location.hostname === "old.yummyani.me") {
+      try { rows = await yummyRows(frame, e.origin); }
+      catch (error) { console.warn("mpv: YummyAnime", error); }
+    }
+    if (/(^|\.)animelib\.org$/.test(location.hostname)) {
+      const id = new URLSearchParams(location.search).get("episode");
+      const api = performance.getEntriesByType("resource").reverse().find(r =>
+        new URL(r.name).pathname === `/api/episodes/${id}`);
+      if (api && /^\d+$/.test(id)) {
+        try {
+          const load = async ep => {
+            const d = JSON.parse(await pageFetch(new URL(`/api/episodes/${ep.id}`,api.name).href, {"Site-Id":"5"})).data;
+            return d.players.filter(p => p.player === "Kodik" && p.src).flatMap(p => {
+            const u = new URL(p.src, location.href);
+            return u.origin === e.origin ? [{path:releasePath(u), title:p.team?.name,
+              number:String(d.number ?? ep.number), season:ep.season, kind:p.translation_type?.label}] : [];
+            });
+          };
+          rows = await load({id});
+          const slug = location.pathname.match(/\/anime\/([^/]+)\/watch/)?.[1];
+          if (slug) {
+            const eps = JSON.parse(await pageFetch(new URL(`/api/episodes?anime_id=${encodeURIComponent(slug)}`,api.name).href,{"Site-Id":"5"})).data;
+            const active = eps.find(ep=>String(ep.id)===id);
+            if (active) {
+              const season = ep => ep.season?.number ?? (typeof ep.season === "object" ? undefined : ep.season);
+              for (const r of rows) r.season = season(active);
+              eps.forEach((ep,i)=>{ if (ep !== active) rows.push({number:String(ep.number), season:season(ep), lazy:i}); });
+              episodeFetchers.set(frame,async i=>eps[i] ? load(eps[i]) : []);
+            }
+          }
+        } catch (error) { console.warn("mpv: Kodik", error); }
+      }
+    }
+    e.source.postMessage("prism-kodik-rows:" + JSON.stringify(rows), e.origin);
+  });
+
+  function parentVersions(index) {
+    if (window === top) return Promise.resolve([]);
+    const prefix = index == null ? "prism-kodik-rows:" : `prism-kodik-result:${index}:`;
+    return new Promise(resolve => {
+      const finish = rows => {
+        clearTimeout(timer);
+        removeEventListener("message", receive);
+        resolve(rows);
+      };
+      function receive(e) {
+        if (e.source !== parent || typeof e.data !== "string" || !e.data.startsWith(prefix)) return;
+        try {
+          const data = JSON.parse(e.data.slice(prefix.length));
+          if (Array.isArray(data)) finish(data);
+        } catch {}
+      }
+      const timer = setTimeout(() => finish([]), 8500);
+      addEventListener("message", receive);
+      parent.postMessage(index == null ? "prism-kodik-list" : `prism-kodik-episode:${index}`, "*");
+    });
+  }
+
+  // Each release has its own player. Read its ordinary HLS request, then
+  // discard the frame immediately; never reuse another release's manifest.
+  async function kodikSource(path) {
+    const frame = document.createElement("iframe");
+    frame.hidden = true;
+    frame.src = location.origin + path;
+    try {
+      const ready = new Promise(resolve => frame.onload = resolve);
+      document.body.appendChild(frame);
+      await Promise.race([ready, delay(4200)]);
+      const doc = frame.contentDocument;
+      if (!doc || releasePath(new URL(frame.contentWindow.location.href)) !== path) return;
+      doc.addEventListener("play", e => {
+        if (e.target.tagName === "VIDEO") { e.target.muted = true; e.target.pause(); }
+      }, true);
+      // Kodik attaches the play handler asynchronously after iframe.onload.
+      await delay(450);
+      doc.querySelector(".play_button")?.click();
+      for (let i=0; i<45; i++) {
+        if (i === 12 && !doc.querySelector("video")) doc.querySelector(".play_button")?.click();
+        const url = frame.contentWindow.performance.getEntriesByType("resource")
+          .find(r => kodikManifest.test(r.name))?.name;
+        if (url) return url;
+        await delay(100);
+      }
+    } finally { frame.remove(); }
+  }
+
+  async function kodikQuality(url) {
+    const playing = url.match(/\/(\d+)\.mp4:hls:/)[1];
+    const levels = [...new Set([Number(playing), 720, 480, 360])].sort((a,b) => b-a);
+    const available = await Promise.all(levels.map(async q => {
+      if (String(q) === playing) return q;
+      try {
+        const r = await fetch(url.replace(/\/\d+\.mp4:hls:/, `/${q}.mp4:hls:`),
+          {method:"HEAD", signal:AbortSignal.timeout(2200)});
+        if (r.ok) return q;
+      } catch {}
+    }));
+    const variants = available.filter(Boolean);
+    return {url:url.replace(/\/\d+\.mp4:hls:/, `/${variants[0]}.mp4:hls:`), variants:variants.join("/")};
+  }
+
+  // A /serial/ embed has its own season, episode and translation selectors.
+  // Look up the exact same season/episode in each release, never its default episode.
+  function episodeLink(doc, season, number) {
+    if (doc.querySelector(".serial-seasons-box select")?.value !== season) return;
+    const ep = [...doc.querySelectorAll(".serial-series-box option")].find(o => o.value === number);
+    if (!ep || ep.dataset.otherTranslation === "true") return;
+    const path = `/seria/${ep.dataset.id}/${ep.dataset.hash}/720p`;
+    return episodePath.test(path) ? path : null;
+  }
+
+  async function serialRows() {
+    const season = document.querySelector(".serial-seasons-box select")?.value;
+    const number = document.querySelector(".serial-series-box select")?.value;
+    const currentPath = episodeLink(document, season, number);
+    if (!currentPath) return;
+    const choices = [...document.querySelectorAll(".serial-translations-box option")].slice(0,40);
+    const rows = [];
+    function collect(doc, row, selectedSeason) {
+      for (const ep of doc.querySelectorAll(".serial-series-box option")) {
+        const path = episodeLink(doc, selectedSeason, ep.value);
+        if (path) rows.push({...row, path, number:ep.value, season:selectedSeason});
+      }
+    }
+    async function collectSeasons(doc,row) {
+      collect(doc,row,season);
+      for (const option of doc.querySelectorAll(".serial-seasons-box option")) {
+        const d=option.dataset;
+        if (option.value===season || d.otherTranslation==="true" ||
+            !/^\d+$/.test(d.serialId || "") || !/^[\w-]+$/.test(d.serialHash || "")) continue;
+        try {
+          const html=await pageFetch(`/serial/${d.serialId}/${d.serialHash}/720p?season=${encodeURIComponent(option.value)}`,{});
+          collect(new DOMParser().parseFromString(html,"text/html"),row,option.value);
+        } catch {}
+      }
+    }
+    if (!choices.length) await collectSeasons(document, {title:"Kodik", kind:"Kodik"});
+    for (let i=0; i<choices.length; i+=3) {
+      await Promise.all(choices.slice(i,i+3).map(async option => {
+        const d = option.dataset;
+        const row = {title:d.title, kind:d.translationType === "subtitles" ? "Субтитры" : "Озвучка"};
+        if (option.selected) return collectSeasons(document, row);
+        if (!/^\d+$/.test(d.mediaId) || !/^[\w-]+$/.test(d.mediaHash || "")) return;
+        try {
+          const html = await pageFetch(`/serial/${d.mediaId}/${d.mediaHash}/720p?season=${encodeURIComponent(season)}`, {});
+          const doc = new DOMParser().parseFromString(html, "text/html");
+          await collectSeasons(doc, row);
+        } catch {}
+      }));
+    }
+    return {rows, currentPath, season, number};
+  }
+
+  function safeRelease(row) {
+    if (typeof row?.path !== "string" || !row.path.startsWith("/") || row.path.startsWith("//") ||
+        typeof row.title !== "string" || !row.title.trim()) return false;
+    try { return releasePath(new URL(row.path, location.origin)) === row.path; }
+    catch { return false; }
+  }
+
+  function kodikGroups(rows, currentPath) {
+    const groups = new Map();
+    const current = rows.find(row=>row?.path === currentPath && safeRelease(row));
+    if (!current) return [];
+    for (const row of rows) {
+      if (!safeRelease(row) && !Number.isInteger(row?.lazy)) continue;
+      const number = String(row.number ?? current.number ?? "1");
+      const season = row.season == null ? undefined : String(row.season);
+      if (number.length > 30 || (season && season.length > 20)) continue;
+      const id = JSON.stringify([season,number]);
+      if (!groups.has(id)) groups.set(id,{number,season,rows:[],lazy:row.lazy});
+      const ep = groups.get(id);
+      if (safeRelease(row)) ep.rows.push(row);
+    }
+    return [...groups.values()].sort((a,b)=>String(a.season).localeCompare(String(b.season),"en",{numeric:true}) ||
+      a.number.localeCompare(b.number,"en",{numeric:true}));
+  }
+
+  async function choicesFor(ep) {
+    if (ep.lazy != null && !ep.rows.length) {
+      ep.rows = (await parentVersions(ep.lazy)).filter(safeRelease);
+    }
+    const unique = new Map();
+    for (const row of ep.rows) {
+      const title = row.title.trim().slice(0,100), kind = String(row.kind || "Kodik").slice(0,40);
+      const key = `${kind}:${title}`;
+      if (!unique.has(key)) unique.set(key,{title,kind,key,path:row.path});
+    }
+    return [...unique.values()].slice(0,40);
+  }
+
+  async function prepareEpisode(ep, key) {
+    const versions = await choicesFor(ep);
+    const v = versions.find(x=>x.key===key);
+    if (v) {
+      const url = await kodikSource(v.path).catch(()=>null);
+      if (url) Object.assign(v, await kodikQuality(url));
+    }
+    return versions.map(({path,...v})=>v);
+  }
+
+  // Only indexes and studio names cross the loopback bridge. The browser
+  // resolves them against its own episode list, never a URL supplied by mpv.
+  function followPlayer(params, groups) {
+    if (typeof GM_xmlhttpRequest !== "function") return;
+    const port = 49152 + crypto.getRandomValues(new Uint16Array(1))[0] % 16384;
+    const token = [...crypto.getRandomValues(new Uint8Array(32))].map(x=>x.toString(16).padStart(2,"0")).join("");
+    params.set("bridge",String(port));
+    params.set("session",token);
+    const send = body => new Promise(resolve=>{
+      GM_xmlhttpRequest({method:"POST",url:`http://127.0.0.1:${port}/prism`,anonymous:true,
+        headers:{"X-Prism":token,"Content-Type":"application/json"},data:JSON.stringify(body),timeout:4000,
+        onload:r=>{try {resolve(r.status===200 ? JSON.parse(r.responseText) : null);} catch {resolve(null);}},
+        ontimeout:()=>resolve(null),onerror:()=>resolve(null),onabort:()=>resolve(null)});
+    });
+    (async()=>{
+      let payload = {}, misses = 0, connected = false;
+      while (misses < (connected ? 6 : 35)) {
+        await delay(1100);
+        const job = await send(payload);
+        if (!job) { misses++; continue; }
+        connected = true; misses = 0; payload = {};
+        if (!Number.isInteger(job.id) || !Number.isInteger(job.index) || !groups[job.index]) continue;
+        const rows = await prepareEpisode(groups[job.index], job.key).catch(()=>[]);
+        payload = {id:job.id,rows};
+      }
+    })().catch(error=>console.warn("mpv: Kodik bridge",error));
+  }
+
+  async function kodikCatalog(params, stream) {
+    const serial = await serialRows();
+    const currentPath = serial?.currentPath || releasePath(new URL(location.href));
+    const rows = serial?.rows || [...kodikLinks(document, location.origin), ...await parentVersions()];
+    const groups = kodikGroups(rows,currentPath);
+    const at = groups.findIndex(ep=>ep.rows.some(r=>r.path===currentPath));
+    if (at < 0) return;
+    const choices = await choicesFor(groups[at]);
+    const current = choices.find(v=>v.path === currentPath);
+    if (!current) return;
+    const versions = [{key:current.key, title:current.title, kind:current.kind, url:stream}];
+    const pending = choices.filter(v=>v!==current);
+    const status = document.createElement("div");
+    status.style.cssText = "position:fixed;top:8%;left:50%;transform:translateX(-50%);z-index:2147483647;background:#181820;color:white;padding:8px 14px;border-radius:12px;font:14px Segoe UI";
+    document.body.appendChild(status);
+    let done = 0;
+    const update = () => status.textContent = `Prism · версии Kodik: ${done + 1}/${pending.length + 1}`;
+    update();
+    try {
+      for (let i=0; i<pending.length; i+=3) {
+        const group = await Promise.all(pending.slice(i,i+3).map(async v => {
+          const url = await kodikSource(v.path).catch(() => null);
+          done++; update();
+          return url && {title:v.title,kind:v.kind,key:v.key,...await kodikQuality(url)};
+        }));
+        for (const v of group) if (v && !versions.some(x => x.url === v.url)) versions.push(v);
+      }
+      const series = groups.map(({number,season})=>({number,season}));
+      if (groups.length>1) {
+        status.textContent = "Prism · готовлю следующие серии…";
+        await Promise.all(groups.slice(at+1,at+4).map(async(ep,i)=>{
+          series[at+1+i].versions = await prepareEpisode(ep,current.key).catch(()=>[]);
+        }));
+      }
+      await attachCatalog(params,[{url:stream,versions,season:groups[at].season,number:groups[at].number,
+        series:groups.length>1 ? series : undefined,at}]);
+      if (groups.length>1) followPlayer(params,groups);
+      let last = at;
+      while (series[last+1]?.versions?.some(v=>v.url)) last++;
+      status.textContent = last>at ? `Prism · готово по серию ${series[last].number} · вкладку можно закрыть` :
+        "Prism · готова текущая серия";
+    } finally { setTimeout(()=>status.remove(),5000); }
   }
 
   async function openInMpv() {
@@ -309,15 +742,22 @@
       title: parentTitle || document.title || "",
     });
     const queue = youtubeQueue();
+    if (kodikHost.test(location.hostname) && kodikManifest.test(stream)) {
+      try { await kodikCatalog(params, stream); }
+      catch (error) { console.warn("mpv: Kodik", error); }
+    }
     if (queue.length > 1) params.set("list", queue.join(","));
 
     // AnimeLIB: все серии тройками q/qt/qv (адрес, название, качества), pos — какая из них открыта сейчас.
     // url/title — та же текущая серия: её одну откроет старый обработчик.
     if (ANIMELIB_VIDEO.test(stream)) {
+      const sub = subtitleUrl(v);
+      if (sub) params.set("sub", sub);
       try {
         const found = await animelibQueue(stream);
         if (found) {
-          const { items, pos } = found;
+          const { items, pos, sub } = found;
+          if (sub) params.set("sub", sub);
           params.set("url", items[pos].url);
           params.set("title", items[pos].title);
           for (const it of items) {
@@ -326,6 +766,7 @@
             params.append("qv", it.variants);
           }
           params.set("pos", String(pos));
+          await attachCatalog(params, items);
         }
       } catch (e) {
         console.warn("mpv button: AnimeLIB", e);
@@ -344,7 +785,9 @@
   btn.addEventListener("click", (e) => {
     e.preventDefault();
     e.stopPropagation();
-    openInMpv();
+    if (btn.disabled) return;
+    btn.disabled = true;
+    openInMpv().finally(() => { btn.disabled = false; });
   });
 
   document.addEventListener("mousemove", onMove, { passive: true, capture: true });
